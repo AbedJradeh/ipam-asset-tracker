@@ -1,0 +1,1004 @@
+openapi: 3.1.0
+info:
+  title: IPAM & Asset Tracker API
+  version: 0.0.0 # replaced at runtime with the deployed version
+  description: |
+    IP address management (sites, VLANs, subnets, host addresses) and hardware asset registry.
+
+    **Auth:** `Authorization: Bearer <token>`, where the token is either a session token from `POST /api/auth/login`
+    (per-user, role-scoped, revocable) or the shared `API_TOKEN` (service credential, admin rights).
+    Roles: `viewer` < `editor` < `admin`. Reads are open (or need `viewer` when `READS_REQUIRE_AUTH=true`);
+    `POST`/`PATCH`/`DELETE` need `editor`; the audit log, user management and the detailed `/health` body need `admin`.
+    401 = no or invalid credential (an expired or revoked session included); 403 = signed in with too low a role.
+
+    **Audit:** every mutation writes an `audit_log` row (before/after JSON) in the same transaction.
+    Signed-in users are recorded by username (verified). With the shared token, send `X-Actor: <name>` (self-declared).
+
+    **Invariants enforced by the database:** subnets never overlap; host addresses must sit inside their subnet
+    and may not be the IPv4 network/broadcast address; VLAN IDs are unique per site.
+servers:
+  - url: /
+tags:
+  - name: health
+  - name: sites
+  - name: vlans
+  - name: subnets
+  - name: ip-addresses
+  - name: assets
+  - name: search
+  - name: stats
+  - name: audit
+  - name: auth
+  - name: users
+security: []
+
+paths:
+  /health:
+    get:
+      tags: [health]
+      summary: Readiness probe. Anonymous callers get status only; a valid bearer token adds process, pool and migration detail.
+      responses:
+        '200': { description: Ready, content: { application/json: { schema: { $ref: '#/components/schemas/Health' } } } }
+        '503': { description: Not ready, content: { application/json: { schema: { $ref: '#/components/schemas/Health' } } } }
+  /health/live:
+    get:
+      tags: [health]
+      summary: Liveness probe (process only, never touches the database)
+      responses:
+        '200':
+          description: Alive
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, uptime_s]
+                properties: { status: { const: ok }, uptime_s: { type: integer } }
+
+  /api/audit:
+    get:
+      tags: [audit]
+      summary: Change history (operator-only, newest first)
+      security: [{ bearer: [] }]
+      parameters:
+        - { name: entity, in: query, schema: { enum: [site, vlan, subnet, asset, ip_address, user] } }
+        - { name: entity_id, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: action, in: query, schema: { enum: [create, update, delete] } }
+        - { name: actor, in: query, schema: { type: string, maxLength: 254 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - $ref: '#/components/parameters/offset'
+      responses:
+        '200':
+          description: Page of audit entries
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/stats:
+    get:
+      tags: [stats]
+      summary: Dashboard summary
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Stats' } } } }
+
+  /api/sites:
+    get:
+      tags: [sites]
+      summary: List sites
+      parameters: [{ $ref: '#/components/parameters/limit' }, { $ref: '#/components/parameters/offset' }, { $ref: '#/components/parameters/q' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/SiteList' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+    post:
+      tags: [sites]
+      summary: Create site
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SiteInput' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Site' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/sites/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [sites]
+      summary: Get site
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Site' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [sites]
+      summary: Update site
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SitePatch' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Site' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      tags: [sites]
+      summary: Delete site (refused while VLANs, subnets or assets reference it)
+      security: [{ bearer: [] }]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/vlans:
+    get:
+      tags: [vlans]
+      summary: List VLANs
+      parameters: [{ $ref: '#/components/parameters/limit' }, { $ref: '#/components/parameters/offset' }, { $ref: '#/components/parameters/q' }, { $ref: '#/components/parameters/site_id' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/VlanList' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+    post:
+      tags: [vlans]
+      summary: Create VLAN
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/VlanInput' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Vlan' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /api/vlans/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [vlans]
+      summary: Get VLAN
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Vlan' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [vlans]
+      summary: Update VLAN
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/VlanPatch' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Vlan' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      tags: [vlans]
+      summary: Delete VLAN (subnets keep existing with vlan_id = null)
+      security: [{ bearer: [] }]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/subnets:
+    get:
+      tags: [subnets]
+      summary: List subnets with utilization
+      parameters: [{ $ref: '#/components/parameters/limit' }, { $ref: '#/components/parameters/offset' }, { $ref: '#/components/parameters/q' }, { $ref: '#/components/parameters/site_id' }, { $ref: '#/components/parameters/vlan_id' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/SubnetList' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+    post:
+      tags: [subnets]
+      summary: Create subnet (rejected if it overlaps any existing subnet)
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SubnetInput' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Subnet' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /api/subnets/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [subnets]
+      summary: Get subnet
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Subnet' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [subnets]
+      summary: Update subnet (CIDR change refused if it would orphan addresses)
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SubnetPatch' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Subnet' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      tags: [subnets]
+      summary: Delete subnet and all its addresses
+      security: [{ bearer: [] }]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/subnets/{id}/next-free:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [subnets]
+      summary: Preview the next free host address (no reservation)
+      responses:
+        '200':
+          description: OK (address is null when exhausted)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [subnet_id, cidr, address]
+                properties:
+                  subnet_id: { type: integer }
+                  cidr: { type: string }
+                  address: { type: [string, 'null'] }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/subnets/{id}/allocate:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    post:
+      tags: [subnets]
+      summary: Atomically allocate the next free host address
+      description: Serialised per subnet with a row lock; safe under concurrent callers.
+      security: [{ bearer: [] }]
+      requestBody: { required: false, content: { application/json: { schema: { $ref: '#/components/schemas/AllocateInput' } } } }
+      responses:
+        '201': { description: Allocated, content: { application/json: { schema: { $ref: '#/components/schemas/IpAddress' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /api/ip-addresses:
+    get:
+      tags: [ip-addresses]
+      summary: List host addresses
+      parameters:
+        - { $ref: '#/components/parameters/limit' }
+        - { $ref: '#/components/parameters/offset' }
+        - { $ref: '#/components/parameters/q' }
+        - { name: subnet_id, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: asset_id, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/IpStatus' } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/IpAddressList' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+    post:
+      tags: [ip-addresses]
+      summary: Register a specific host address
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/IpAddressInput' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/IpAddress' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /api/ip-addresses/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [ip-addresses]
+      summary: Get host address
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/IpAddress' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [ip-addresses]
+      summary: Update host address
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/IpAddressPatch' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/IpAddress' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      tags: [ip-addresses]
+      summary: Release host address
+      security: [{ bearer: [] }]
+      responses:
+        '204': { description: Released }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/assets:
+    get:
+      tags: [assets]
+      summary: List assets
+      parameters:
+        - { $ref: '#/components/parameters/limit' }
+        - { $ref: '#/components/parameters/offset' }
+        - { $ref: '#/components/parameters/q' }
+        - { $ref: '#/components/parameters/site_id' }
+        - { name: type, in: query, schema: { $ref: '#/components/schemas/AssetType' } }
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/AssetStatus' } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AssetList' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+    post:
+      tags: [assets]
+      summary: Create asset
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AssetInput' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Asset' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /api/assets/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [assets]
+      summary: Get asset with its addresses
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Asset' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [assets]
+      summary: Update asset
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AssetPatch' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Asset' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      tags: [assets]
+      summary: Delete asset (its addresses are kept, asset_id set to null)
+      security: [{ bearer: [] }]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/sites/export.csv:
+    get:
+      tags: [sites]
+      summary: Export sites as CSV (same filters as the list, no paging; header row is the import format)
+      parameters:
+        - { $ref: '#/components/parameters/q' }
+      responses:
+        '200': { description: 'CSV file (cells starting with = + - @ are prefixed with an apostrophe)', content: { text/csv: { schema: { type: string } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+  /api/vlans/export.csv:
+    get:
+      tags: [vlans]
+      summary: Export vlans as CSV (same filters as the list, no paging; header row is the import format)
+      parameters:
+        - { $ref: '#/components/parameters/q' }
+        - { $ref: '#/components/parameters/site_id' }
+      responses:
+        '200': { description: 'CSV file (cells starting with = + - @ are prefixed with an apostrophe)', content: { text/csv: { schema: { type: string } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+  /api/assets/export.csv:
+    get:
+      tags: [assets]
+      summary: Export assets as CSV (same filters as the list, no paging; header row is the import format)
+      parameters:
+        - { $ref: '#/components/parameters/q' }
+        - { $ref: '#/components/parameters/site_id' }
+        - { name: type, in: query, schema: { $ref: '#/components/schemas/AssetType' } }
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/AssetStatus' } }
+      responses:
+        '200': { description: 'CSV file (cells starting with = + - @ are prefixed with an apostrophe)', content: { text/csv: { schema: { type: string } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+  /api/ip-addresses/export.csv:
+    get:
+      tags: [ip-addresses]
+      summary: Export ip-addresses as CSV (same filters as the list, no paging; header row is the import format)
+      parameters:
+        - { $ref: '#/components/parameters/q' }
+        - { name: subnet_id, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: asset_id, in: query, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200': { description: 'CSV file (cells starting with = + - @ are prefixed with an apostrophe)', content: { text/csv: { schema: { type: string } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+  /api/assets/import:
+    post:
+      tags: [assets]
+      summary: Bulk upsert assets from CSV (all-or-nothing, keyed on asset_tag)
+      description: Header columns are those of /api/assets/export.csv; asset_tag, type, vendor, model and site_code are required. At most 5000 rows.
+      security: [{ bearer: [] }]
+      parameters:
+        - { name: dry_run, in: query, schema: { type: string, enum: ['true', 'false'] } }
+      requestBody: { required: true, content: { text/csv: { schema: { type: string } } } }
+      responses:
+        '200': { description: Imported (or validated when dry_run=true), content: { application/json: { schema: { $ref: '#/components/schemas/ImportResult' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/BadRequest' }
+        '422': { description: One or more rows failed validation; nothing was written, content: { application/json: { schema: { $ref: '#/components/schemas/ImportErrors' } } } }
+  /api/search:
+    get:
+      tags: [search]
+      summary: Global search across sites, VLANs, subnets, IP addresses and assets (an IP also matches containing subnets)
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 2, maxLength: 100 } }
+      responses:
+        '200': { description: Up to 8 hits per kind, content: { application/json: { schema: { $ref: '#/components/schemas/SearchResults' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/auth/login:
+    post:
+      tags: [auth]
+      summary: Sign in; returns a session token, or sets the httpOnly ipam_session cookie
+      description: |
+        10 failed attempts lock the account for 15 minutes, except at the address of its last successful sign-in.
+        Each client address is limited to LOGIN_IP_MAX_FAILURES failed attempts per 15 minutes (then 429).
+        `session: cookie` (browsers) sets `ipam_session` (HttpOnly, SameSite=Strict) and omits `token`;
+        cookie-authenticated writes must send `X-Requested-With`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password]
+              properties:
+                username: { type: string, minLength: 1, maxLength: 64 }
+                password: { type: string, minLength: 1, maxLength: 128, format: password }
+                session: { type: string, enum: [token, cookie], default: token }
+      responses:
+        '200':
+          description: Signed in
+          headers:
+            Set-Cookie: { description: 'ipam_session (only with session=cookie)', schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [expires_at, user]
+                properties:
+                  token: { type: string, pattern: '^ipam_s_' }
+                  expires_at: { type: string, format: date-time }
+                  user: { $ref: '#/components/schemas/UserRef' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429':
+          description: Too many failed sign-ins from this address
+          headers: { Retry-After: { schema: { type: integer } } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  /api/auth/logout:
+    post:
+      tags: [auth]
+      summary: End the current session
+      security: [{ bearer: [] }]
+      responses:
+        '204': { description: Signed out }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/auth/me:
+    get:
+      tags: [auth]
+      summary: Who the presented credential belongs to
+      security: [{ bearer: [] }]
+      responses:
+        '200':
+          description: Current identity
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, username, role, service]
+                properties:
+                  id: { type: [integer, 'null'] }
+                  username: { type: [string, 'null'] }
+                  role: { enum: [viewer, editor, admin] }
+                  service: { type: boolean, description: true for the shared API_TOKEN }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/auth/password:
+    post:
+      tags: [auth]
+      summary: Change own password (ends the user's other sessions)
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string, format: password }
+                new_password: { type: string, minLength: 12, maxLength: 128, format: password }
+      responses:
+        '204': { description: Changed }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/users:
+    get:
+      tags: [users]
+      summary: List accounts (admin)
+      security: [{ bearer: [] }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, total]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/User' } }
+                  total: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [users]
+      summary: Create account (admin)
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password, role]
+              properties:
+                username: { type: string, pattern: '^[A-Za-z0-9._@-]{3,64}$' }
+                password: { type: string, minLength: 12, maxLength: 128, format: password }
+                role: { enum: [viewer, editor, admin] }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/users/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    patch:
+      tags: [users]
+      summary: Change role, (de)activate, reset password or unlock (admin). Deactivation and resets revoke sessions.
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                role: { enum: [viewer, editor, admin] }
+                active: { type: boolean }
+                password: { type: string, minLength: 12, maxLength: 128, format: password }
+                unlock: { const: true }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      tags: [users]
+      summary: Delete account (admin; the last active admin cannot be removed)
+      security: [{ bearer: [] }]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+
+  parameters:
+    id: { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+    limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+    offset: { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+    q: { name: q, in: query, description: Case-insensitive substring search, schema: { type: string, maxLength: 100 } }
+    site_id: { name: site_id, in: query, schema: { type: integer, minimum: 1 } }
+    vlan_id: { name: vlan_id, in: query, schema: { type: integer, minimum: 1 } }
+
+  responses:
+    BadRequest: { description: Invalid input, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Unauthorized: { description: Missing or invalid bearer token, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Forbidden: { description: Signed in but the role is too low, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    NotFound: { description: Not found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Conflict: { description: Uniqueness, overlap or reference conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Unprocessable: { description: Violates a domain rule, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    TooLarge: { description: Too many rows or too large a body, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        constraint: { type: string }
+        detail: { type: string }
+        details:
+          type: array
+          items: { type: object, required: [path, message], properties: { path: { type: string }, message: { type: string } } }
+
+    SearchResults:
+      type: object
+      required: [q, results]
+      properties:
+        q: { type: string }
+        results:
+          type: array
+          items:
+            type: object
+            required: [kind, id, label, detail, href]
+            additionalProperties: false
+            properties:
+              kind: { type: string, enum: [site, vlan, subnet, ip_address, asset] }
+              id: { type: integer }
+              label: { type: string }
+              detail: { type: string }
+              href: { type: string }
+    ImportResult:
+      type: object
+      required: [created, updated, unchanged, dry_run]
+      additionalProperties: false
+      properties:
+        created: { type: integer }
+        updated: { type: integer }
+        unchanged: { type: integer }
+        dry_run: { type: boolean }
+    ImportErrors:
+      type: object
+      required: [error, errors]
+      properties:
+        error: { type: string }
+        errors:
+          type: array
+          items: { type: object, required: [row, error], properties: { row: { type: integer }, error: { type: string } } }
+
+    Page:
+      type: object
+      required: [data, total, limit, offset]
+      properties:
+        total: { type: integer, minimum: 0 }
+        limit: { type: integer }
+        offset: { type: integer }
+
+    AuditEntry:
+      type: object
+      required: [id, at, action, entity, entity_id, actor, actor_verified, client_ip, request_id, before, after]
+      properties:
+        id: { type: integer }
+        at: { type: string, format: date-time }
+        action: { enum: [create, update, delete] }
+        entity: { enum: [site, vlan, subnet, asset, ip_address, user] }
+        entity_id: { type: integer }
+        actor: { type: [string, 'null'], maxLength: 254 }
+        actor_verified: { type: boolean, description: 'true when the OIDC edge vouched for actor; false for self-declared X-Actor' }
+        client_ip: { type: [string, 'null'] }
+        request_id: { type: [string, 'null'] }
+        before: { type: [object, 'null'] }
+        after: { type: [object, 'null'] }
+
+    Health:
+      type: object
+      required: [status, version, database]
+      properties:
+        status: { enum: [ok, degraded] }
+        version: { type: string }
+        timestamp: { type: string, format: date-time }
+        process:
+          type: object
+          required: [status, pid, uptime_s, rss_mb]
+          properties:
+            status: { const: ok }
+            pid: { type: integer }
+            node: { type: string }
+            uptime_s: { type: integer }
+            rss_mb: { type: integer }
+            heap_used_mb: { type: integer }
+        database:
+          type: object
+          required: [status]
+          properties:
+            status: { enum: [ok, migrations_pending, unreachable] }
+            latency_ms: { type: number }
+            pending_migrations: { type: array, items: { type: string } }
+            pool: { type: object }
+            error: { type: string }
+
+    Stats:
+      type: object
+      required: [counts, assets_by_status, top_utilized_subnets, warranty_attention]
+      properties:
+        counts:
+          type: object
+          required: [sites, vlans, subnets, assets, ip_addresses]
+          additionalProperties: { type: integer }
+        assets_by_status: { type: object, additionalProperties: { type: integer } }
+        top_utilized_subnets:
+          type: array
+          items:
+            type: object
+            required: [id, cidr, site_code, used, usable, utilization]
+            properties:
+              id: { type: integer }
+              cidr: { type: string }
+              site_code: { type: string }
+              description: { type: [string, 'null'] }
+              used: { type: integer }
+              usable: { type: string }
+              utilization: { type: number }
+        warranty_attention:
+          type: array
+          items:
+            type: object
+            required: [id, asset_tag, warranty_until]
+            properties:
+              id: { type: integer }
+              asset_tag: { type: string }
+              hostname: { type: [string, 'null'] }
+              warranty_until: { type: string, format: date }
+
+    Site:
+      type: object
+      required: [id, code, name, created_at, vlan_count, subnet_count, asset_count]
+      additionalProperties: false
+      properties:
+        id: { type: integer }
+        code: { type: string, pattern: '^[A-Z0-9-]{2,16}$' }
+        name: { type: string }
+        address: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        vlan_count: { type: integer }
+        subnet_count: { type: integer }
+        asset_count: { type: integer }
+    SiteInput:
+      allOf: [{ $ref: '#/components/schemas/SiteFields' }]
+      required: [code, name]
+    SiteFields:
+      type: object
+      additionalProperties: false
+      properties:
+        code: { type: string, pattern: '^[A-Za-z0-9-]{2,16}$', description: Uppercased on save }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        address: { type: [string, 'null'], maxLength: 300 }
+    SitePatch: { allOf: [{ $ref: '#/components/schemas/SiteFields' }], minProperties: 1 }
+    SiteList:
+      allOf: [{ $ref: '#/components/schemas/Page' }]
+      properties: { data: { type: array, items: { $ref: '#/components/schemas/Site' } } }
+
+    Vlan:
+      type: object
+      required: [id, site_id, site_code, vid, name, created_at, subnet_count]
+      additionalProperties: false
+      properties:
+        id: { type: integer }
+        site_id: { type: integer }
+        site_code: { type: string }
+        vid: { type: integer, minimum: 1, maximum: 4094 }
+        name: { type: string }
+        description: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        subnet_count: { type: integer }
+    VlanInput:
+      allOf: [{ $ref: '#/components/schemas/VlanFields' }]
+      required: [site_id, vid, name]
+    VlanFields:
+      type: object
+      additionalProperties: false
+      properties:
+        site_id: { type: integer, minimum: 1 }
+        vid: { type: integer, minimum: 1, maximum: 4094 }
+        name: { type: string, minLength: 1, maxLength: 64 }
+        description: { type: [string, 'null'], maxLength: 500 }
+    VlanPatch: { allOf: [{ $ref: '#/components/schemas/VlanFields' }], minProperties: 1 }
+    VlanList:
+      allOf: [{ $ref: '#/components/schemas/Page' }]
+      properties: { data: { type: array, items: { $ref: '#/components/schemas/Vlan' } } }
+
+    Subnet:
+      type: object
+      required: [id, site_id, site_code, cidr, family, used, usable, utilization, created_at]
+      additionalProperties: false
+      properties:
+        id: { type: integer }
+        site_id: { type: integer }
+        site_code: { type: string }
+        vlan_id: { type: [integer, 'null'] }
+        vid: { type: [integer, 'null'] }
+        vlan_name: { type: [string, 'null'] }
+        cidr: { type: string, examples: ['10.10.20.0/24'] }
+        family: { enum: [4, 6] }
+        gateway: { type: [string, 'null'] }
+        description: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        used: { type: integer, description: Registered host addresses }
+        usable: { type: string, pattern: '^\d+$', description: Usable host count as a decimal string (IPv6 exceeds 2^53) }
+        utilization: { type: number, minimum: 0, maximum: 100, description: Percent used }
+    SubnetInput:
+      allOf: [{ $ref: '#/components/schemas/SubnetFields' }]
+      required: [site_id, cidr]
+    SubnetFields:
+      type: object
+      additionalProperties: false
+      properties:
+        site_id: { type: integer, minimum: 1 }
+        vlan_id: { type: [integer, 'null'], minimum: 1 }
+        cidr: { type: string, description: Network address with prefix; host bits must be zero }
+        gateway: { type: [string, 'null'] }
+        description: { type: [string, 'null'], maxLength: 500 }
+    SubnetPatch: { allOf: [{ $ref: '#/components/schemas/SubnetFields' }], minProperties: 1 }
+    SubnetList:
+      allOf: [{ $ref: '#/components/schemas/Page' }]
+      properties: { data: { type: array, items: { $ref: '#/components/schemas/Subnet' } } }
+
+    IpStatus: { enum: [reserved, assigned, dhcp, deprecated] }
+    IpAddress:
+      type: object
+      required: [id, subnet_id, address, family, status, subnet_cidr, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        id: { type: integer }
+        subnet_id: { type: integer }
+        subnet_cidr: { type: string }
+        address: { type: string }
+        family: { enum: [4, 6] }
+        status: { $ref: '#/components/schemas/IpStatus' }
+        hostname: { type: [string, 'null'] }
+        asset_id: { type: [integer, 'null'] }
+        asset_tag: { type: [string, 'null'] }
+        interface: { type: [string, 'null'] }
+        description: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    IpAddressInput:
+      type: object
+      required: [subnet_id, address]
+      additionalProperties: false
+      properties:
+        subnet_id: { type: integer, minimum: 1 }
+        address: { type: string, description: Host address without prefix }
+        status: { $ref: '#/components/schemas/IpStatus' }
+        hostname: { type: [string, 'null'], maxLength: 253 }
+        asset_id: { type: [integer, 'null'], minimum: 1 }
+        interface: { type: [string, 'null'], maxLength: 64 }
+        description: { type: [string, 'null'], maxLength: 500 }
+    IpAddressPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        address: { type: string }
+        status: { $ref: '#/components/schemas/IpStatus' }
+        hostname: { type: [string, 'null'] }
+        asset_id: { type: [integer, 'null'] }
+        interface: { type: [string, 'null'] }
+        description: { type: [string, 'null'] }
+    AllocateInput:
+      type: object
+      additionalProperties: false
+      properties:
+        status: { $ref: '#/components/schemas/IpStatus' }
+        hostname: { type: [string, 'null'] }
+        asset_id: { type: [integer, 'null'] }
+        interface: { type: [string, 'null'] }
+        description: { type: [string, 'null'] }
+    IpAddressList:
+      allOf: [{ $ref: '#/components/schemas/Page' }]
+      properties: { data: { type: array, items: { $ref: '#/components/schemas/IpAddress' } } }
+
+    AssetType: { enum: [router, switch, firewall, server, access_point, ups, other] }
+    AssetStatus: { enum: [in_service, spare, rma, retired] }
+    Asset:
+      type: object
+      required: [id, asset_tag, type, status, vendor, model, site_id, site_code, warranty_expired, addresses, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        id: { type: integer }
+        asset_tag: { type: string }
+        hostname: { type: [string, 'null'] }
+        type: { $ref: '#/components/schemas/AssetType' }
+        status: { $ref: '#/components/schemas/AssetStatus' }
+        vendor: { type: string }
+        model: { type: string }
+        serial: { type: [string, 'null'] }
+        site_id: { type: integer }
+        site_code: { type: string }
+        purchased_on: { type: [string, 'null'], format: date }
+        warranty_until: { type: [string, 'null'], format: date }
+        warranty_expired: { type: boolean }
+        notes: { type: [string, 'null'] }
+        addresses:
+          type: array
+          items:
+            type: object
+            required: [id, address, status]
+            properties:
+              id: { type: integer }
+              address: { type: string }
+              interface: { type: [string, 'null'] }
+              status: { $ref: '#/components/schemas/IpStatus' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    AssetInput:
+      allOf: [{ $ref: '#/components/schemas/AssetFields' }]
+      required: [asset_tag, type, vendor, model, site_id]
+    AssetFields:
+      type: object
+      additionalProperties: false
+      properties:
+        asset_tag: { type: string, pattern: '^[A-Za-z0-9-]{3,32}$' }
+        hostname: { type: [string, 'null'] }
+        type: { $ref: '#/components/schemas/AssetType' }
+        status: { $ref: '#/components/schemas/AssetStatus' }
+        vendor: { type: string, minLength: 1, maxLength: 80 }
+        model: { type: string, minLength: 1, maxLength: 120 }
+        serial: { type: [string, 'null'], maxLength: 80 }
+        site_id: { type: integer, minimum: 1 }
+        purchased_on: { type: [string, 'null'], format: date }
+        warranty_until: { type: [string, 'null'], format: date }
+        notes: { type: [string, 'null'], maxLength: 2000 }
+    AssetPatch: { allOf: [{ $ref: '#/components/schemas/AssetFields' }], minProperties: 1 }
+    AssetList:
+      allOf: [{ $ref: '#/components/schemas/Page' }]
+      properties: { data: { type: array, items: { $ref: '#/components/schemas/Asset' } } }
+
+    UserRef:
+      type: object
+      required: [id, username, role]
+      properties:
+        id: { type: integer }
+        username: { type: string }
+        role: { enum: [viewer, editor, admin] }
+    User:
+      type: object
+      additionalProperties: false
+      required: [id, username, role, active, locked_until, last_login_at, created_at, updated_at, active_sessions]
+      properties:
+        id: { type: integer }
+        username: { type: string }
+        role: { enum: [viewer, editor, admin] }
+        active: { type: boolean }
+        locked_until: { type: [string, 'null'], format: date-time }
+        last_login_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        active_sessions: { type: integer, minimum: 0 }

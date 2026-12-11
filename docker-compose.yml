@@ -1,0 +1,90 @@
+# Local/full-stack build: docker compose up --build   (requires .env, see .env.example)
+name: ipam
+
+x-api-env: &api-env
+  NODE_ENV: production
+  DATABASE_URL: postgres://ipam:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/ipam
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ipam
+      POSTGRES_USER: ipam
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ipam -d ipam"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  # One-shot: applies pending migrations, then exits. api starts only if it exits 0.
+  migrate:
+    build: { context: ./backend, args: { APP_VERSION: local } }
+    image: ipam-api:local
+    command: ["node", "src/cli.js", "migrate"]
+    environment: *api-env
+    depends_on: { db: { condition: service_healthy } }
+    restart: "no"
+    <<: *hardening
+
+  api:
+    build: { context: ./backend, args: { APP_VERSION: local } }   # same build as migrate (cached)
+    image: ipam-api:local
+    environment:
+      <<: *api-env
+      API_TOKEN: ${API_TOKEN:?set API_TOKEN in .env (>= 24 chars)}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-12}
+      LOGIN_IP_MAX_FAILURES: ${LOGIN_IP_MAX_FAILURES:-20}
+      READS_REQUIRE_AUTH: ${READS_REQUIRE_AUTH:-false}
+    depends_on:
+      db: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    tmpfs: [/tmp]
+    restart: unless-stopped
+    <<: *hardening
+
+  web:
+    build: { context: ./frontend, args: { APP_VERSION: local } }
+    image: ipam-web:local
+    environment:
+      SERVER_NAME: ${SERVER_NAME:-_}
+      TLS_SELF_SIGNED_CN: ${TLS_SELF_SIGNED_CN:-localhost}
+      HTTPS_REDIRECT_PORT: ${HTTPS_REDIRECT_PORT-:${HTTPS_PORT:-8443}}   # local ports are non-standard: redirect must keep :8443
+    ports:
+      - "${HTTP_PORT:-8080}:8080"
+      - "${HTTPS_PORT:-8443}:8443"
+    volumes:
+      - web-certs:/etc/nginx/certs   # self-signed cert generated here on first boot
+    depends_on: { api: { condition: service_healthy } }
+    # nginx runs as uid 101; own the tmpfs explicitly instead of relying on the 1777 default.
+    # conf.d: envsubst renders templates here at start.
+    tmpfs:
+      - /tmp:uid=101,gid=101,mode=0700,noexec,nosuid
+      - /var/cache/nginx:uid=101,gid=101,mode=0700,noexec,nosuid
+      - /etc/nginx/conf.d:uid=101,gid=101,mode=0755,noexec,nosuid,size=1m
+    read_only: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+volumes:
+  pgdata:
+  web-certs:

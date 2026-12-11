@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+*.log
+.env
+.env.*
+!.env.example
+certs/
+backups/
+deploy-history.log
+.claude/settings.local.json
+test-results/
+playwright-report/
+blob-report/

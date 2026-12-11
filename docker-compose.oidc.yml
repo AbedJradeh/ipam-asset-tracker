@@ -1,0 +1,36 @@
+# Per-user identity at the edge (OIDC via oauth2-proxy). Overlay on either stack:
+#   docker compose -f docker-compose.prod.yml -f docker-compose.oidc.yml up -d
+# Needs in .env: OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OAUTH2_PROXY_COOKIE_SECRET, PUBLIC_URL.
+# Register ${PUBLIC_URL}/oauth2/callback as the redirect URI at your IdP (Entra ID, Google, Keycloak, Okta...).
+# Effect: nginx demands a session for everything but /health; the API records the verified email as the
+# audit actor (actor_verified=true). The bearer token is still required for writes.
+services:
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:${OAUTH2_PROXY_VERSION:-v7.12.0}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      OAUTH2_PROXY_PROVIDER: ${OIDC_PROVIDER:-oidc}
+      OAUTH2_PROXY_OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:?set OIDC_ISSUER_URL in .env}
+      OAUTH2_PROXY_CLIENT_ID: ${OIDC_CLIENT_ID:?set OIDC_CLIENT_ID in .env}
+      OAUTH2_PROXY_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?set OIDC_CLIENT_SECRET in .env}
+      OAUTH2_PROXY_COOKIE_SECRET: ${OAUTH2_PROXY_COOKIE_SECRET:?set OAUTH2_PROXY_COOKIE_SECRET (32 random bytes, base64) in .env}
+      OAUTH2_PROXY_REDIRECT_URL: ${PUBLIC_URL:?set PUBLIC_URL (e.g. https://ipam.example.com) in .env}/oauth2/callback
+      OAUTH2_PROXY_EMAIL_DOMAINS: ${OIDC_EMAIL_DOMAINS:-*}
+      OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+      OAUTH2_PROXY_REVERSE_PROXY: "true"
+      OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
+      OAUTH2_PROXY_UPSTREAMS: static://202
+      OAUTH2_PROXY_COOKIE_SECURE: "true"
+      OAUTH2_PROXY_COOKIE_SAMESITE: lax
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+  web:
+    environment:
+      AUTH_MODE: oidc
+    depends_on:
+      oauth2-proxy: { condition: service_started }
+  api:
+    environment:
+      TRUST_AUTH_USER: "true"

@@ -1,0 +1,291 @@
+# lint -> test (real PostgreSQL) -> e2e (compose stack + smoke via nginx) -> build/push images to GHCR -> SSH deploy with health gate.
+# PRs run everything up to an unpushed image build. main pushes sha-<7> + latest and deploys.
+# Tags v*.*.* push semver tags (no deploy). Deploy needs secrets: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY,
+# DEPLOY_PATH (optional: DEPLOY_PORT, DEPLOY_HOST_FINGERPRINT). Without DEPLOY_HOST the deploy job no-ops.
+name: ci-cd
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NODE_VERSION: '26'
+
+jobs:
+  lint:
+    name: lint (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [backend, frontend]
+    defaults:
+      run:
+        working-directory: ${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ${{ matrix.app }}/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - if: matrix.app == 'frontend'
+        run: npm run typecheck
+      - name: Lint Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: ${{ matrix.app }}/Dockerfile
+          failure-threshold: error
+
+  test-backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ipam
+          POSTGRES_PASSWORD: ipam
+          POSTGRES_DB: ipam_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U ipam -d ipam_test"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      # Same suites as local (PGlite), but against the production engine; also proves the
+      # concurrent-allocation guarantee under real row locks.
+      TEST_DATABASE_URL: postgres://ipam:ipam@localhost:5432/ipam_test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run test:coverage
+      - name: Migrations are idempotent and report clean status
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+        run: |
+          node src/cli.js migrate
+          node src/cli.js migrate
+          node src/cli.js status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-coverage
+          path: backend/coverage
+          retention-days: 7
+          if-no-files-found: ignore
+
+  test-frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run build
+
+  # Real browser against the real API (dev-lite: migrated + seeded in-memory Postgres) through the Vite proxy:
+  # sign-in, RBAC hiding, IP allocation -> audit row, "/" global search, CSV export download and CSV import.
+  browser-e2e:
+    needs: [test-backend, test-frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: backend
+      - run: npm ci --no-audit --no-fund
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - run: npm run e2e
+        working-directory: frontend
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            frontend/playwright-report
+            frontend/test-results
+          retention-days: 7
+
+  # Boots the real containers (postgres + migrate + api + nginx) and runs the smoke test through TLS.
+  # Nothing is pushed unless the images actually start, migrate, serve and enforce the edge headers.
+  e2e:
+    needs: [lint, test-backend, test-frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Throwaway secrets
+        run: |
+          {
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
+            echo "API_TOKEN=$(openssl rand -hex 32)"
+          } > .env
+      - name: Build and start the stack
+        run: |
+          docker compose up --build --detach
+          # Readiness through nginx (TLS + proxy + DB + migrations), not just container state.
+          for i in $(seq 1 60); do
+            curl -skf https://localhost:8443/health >/dev/null && exit 0
+            sleep 3
+          done
+          echo "stack not ready after 180s" >&2; docker compose ps; exit 1
+      - name: Smoke test through nginx
+        run: |
+          set -a; . ./.env; set +a
+          SMOKE_INSECURE=1 node scripts/smoke.mjs https://localhost:8443 http://localhost:8080
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+      - name: Tear down
+        if: always()
+        run: docker compose down --volumes --remove-orphans
+
+  images:
+    name: image (${{ matrix.name }})
+    needs: [e2e, browser-e2e]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: api
+            context: backend
+          - name: web
+            context: frontend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/ipam-${{ matrix.name }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=ref,event=pr
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: APP_VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,scope=${{ matrix.name }},mode=max
+
+  deploy:
+    needs: images
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - id: gate
+        name: Check deploy secrets
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USER: ${{ secrets.DEPLOY_USER }}
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DPATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          if [ -z "$HOST" ]; then
+            echo "::notice::DEPLOY_HOST not configured; images are published, deploy skipped."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          for v in USER KEY DPATH; do
+            eval "val=\${$v}"
+            if [ -z "$val" ]; then echo "::error::deploy secret for $v is missing"; exit 1; fi
+          done
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@v5
+      - name: Upload compose bundle
+        if: steps.gate.outputs.enabled == 'true'
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          port: ${{ secrets.DEPLOY_PORT || 22 }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          fingerprint: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+          source: docker-compose.prod.yml,docker-compose.oidc.yml,deploy/deploy.sh,.env.example
+          target: ${{ secrets.DEPLOY_PATH }}
+      - name: Pull, migrate, roll out, health-gate
+        if: steps.gate.outputs.enabled == 'true'
+        uses: appleboy/ssh-action@v1
+        env:
+          IMAGE_TAG: ${{ steps.gate.outputs.tag }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          port: ${{ secrets.DEPLOY_PORT || 22 }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          fingerprint: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+          envs: IMAGE_TAG,DEPLOY_PATH,GHCR_USER,GHCR_TOKEN
+          command_timeout: 15m
+          script: |
+            set -eu
+            cd "$DEPLOY_PATH"
+            install -m 755 deploy/deploy.sh ./deploy.sh
+            # GITHUB_TOKEN dies with this job; log out so no credential lingers on the host.
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+            ./deploy.sh "$IMAGE_TAG"
