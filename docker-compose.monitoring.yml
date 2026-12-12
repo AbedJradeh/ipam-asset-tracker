@@ -21,7 +21,7 @@ services:
     secrets: [metrics_token]
     ports: ["127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"]
     depends_on: { api: { condition: service_healthy } }
-    read_only: true
+    # read_only is intentionally off: Compose cannot inject an environment-sourced secret into a read-only service.
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
