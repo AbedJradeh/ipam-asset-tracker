@@ -16,6 +16,7 @@ import { sitesRouter, vlansRouter, assetsRouter, ipAddressesRouter } from './rou
 import { subnetsRouter, withUtilization } from './routes/subnets.js';
 import { searchRouter } from './routes/search.js';
 import { assetImportRouter } from './routes/assetImport.js';
+import { createMetrics } from './lib/metrics.js';
 
 export const openapiSpec = parseYaml(readFileSync(new URL('./openapi.yaml', import.meta.url), 'utf8'));
 
@@ -34,7 +35,10 @@ export function createApp({ db, config, logger = pino({ level: config.logLevel }
     res.setHeader('X-Request-Id', id);
     return id;
   };
-  app.use(pinoHttp({ logger, genReqId, autoLogging: { ignore: (req) => req.url.startsWith('/health') } }));
+  app.use(pinoHttp({ logger, genReqId, autoLogging: { ignore: (req) => /^\/(health|metrics)/.test(req.url) } }));
+  const metrics = createMetrics({ db, token: config.metricsToken, version: config.version, collectDefaults: config.nodeEnv !== 'test' });
+  app.use(metrics.middleware);
+  app.get('/metrics', metrics.handler);
   app.use(express.json({ limit: '100kb' }));
 
   // Secure cookies in production (TLS at nginx); otherwise only when the request itself arrived over https.

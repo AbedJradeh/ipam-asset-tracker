@@ -11,6 +11,8 @@ export function loadConfig(env = process.env) {
     port: Number(env.PORT || 3000),
     databaseUrl: env.DATABASE_URL,
     apiToken: env.API_TOKEN || '',
+    // Bearer token Prometheus sends to GET /metrics; unset = endpoint disabled (404).
+    metricsToken: env.METRICS_TOKEN || '',
     authDisabled,
     logLevel: env.LOG_LEVEL || (nodeEnv === 'test' ? 'silent' : 'info'),
     trustProxy: env.TRUST_PROXY ?? 'loopback, linklocal, uniquelocal',
@@ -31,6 +33,7 @@ export function loadConfig(env = process.env) {
   if (nodeEnv === 'production') {
     if (authDisabled) errors.push('AUTH_DISABLED=true is not allowed in production');
     if (cfg.apiToken.length < 24) errors.push('API_TOKEN must be at least 24 characters in production');
+    if (cfg.metricsToken && cfg.metricsToken.length < 24) errors.push('METRICS_TOKEN must be at least 24 characters in production');
   } else if (!cfg.apiToken && !authDisabled) {
     errors.push('API_TOKEN is required (or set AUTH_DISABLED=true for local development)');
   }

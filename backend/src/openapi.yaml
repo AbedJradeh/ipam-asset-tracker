@@ -54,6 +54,18 @@ paths:
                 required: [status, uptime_s]
                 properties: { status: { const: ok }, uptime_s: { type: integer } }
 
+  /metrics:
+    get:
+      tags: [health]
+      summary: Prometheus exposition (subnet utilization, assets, pool, HTTP latency). Needs METRICS_TOKEN, not API_TOKEN; never proxied by nginx.
+      security: [{ bearer: [] }]
+      responses:
+        '200':
+          description: Prometheus text format 0.0.4
+          content: { text/plain: { schema: { type: string } } }
+        '401': { description: Missing or wrong metrics token }
+        '404': { description: METRICS_TOKEN not configured (endpoint disabled) }
+
   /api/audit:
     get:
       tags: [audit]
