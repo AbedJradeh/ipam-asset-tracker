@@ -2,8 +2,12 @@
 // Contract: { query(text, params) -> { rows, rowCount }, exec(sql), tx(fn(db)), ping(), close() }
 import pg from 'pg';
 
-// DATE columns stay 'YYYY-MM-DD' strings (no timezone shifting); bigint counts are cast ::int in SQL.
+// DATE columns stay 'YYYY-MM-DD' strings (no timezone shifting).
+// INT8 (bigint identity ids, count(*)) parses to Number so node-pg matches PGlite and the OpenAPI `integer` ids.
+// shortcut: exact only below 2^53, upgrade to BigInt/string ids if any bigint column could exceed that.
+const parseInt8 = (v) => Number(v);
 pg.types.setTypeParser(1082, (v) => v);
+pg.types.setTypeParser(20, parseInt8);
 
 function wrapPgClient(client) {
   return {
@@ -15,9 +19,10 @@ function wrapPgClient(client) {
   };
 }
 
-export function createPgDb({ connectionString, max = 10, statementTimeoutMs = 10_000 }) {
+export function createPgDb({ connectionString, max = 10, statementTimeoutMs = 10_000, searchPath }) {
   const pool = new pg.Pool({
     connectionString,
+    ...(searchPath ? { options: `-c search_path=${searchPath}` } : {}),
     max,
     statement_timeout: statementTimeoutMs,
     connectionTimeoutMillis: 5_000,
@@ -60,7 +65,7 @@ function wrapPglite(conn) {
 
 export async function createPgliteDb() {
   const { PGlite } = await import('@electric-sql/pglite');
-  const lite = new PGlite({ parsers: { 1082: (v) => v } });
+  const lite = new PGlite({ parsers: { 1082: (v) => v, 20: parseInt8 } });
   await lite.waitReady;
   const base = wrapPglite(lite);
   return {

@@ -10,11 +10,20 @@ import { createApp, openapiSpec } from '../src/app.js';
 export const TOKEN = 'test-token-0123456789abcdef';
 export const auth = { Authorization: `Bearer ${TOKEN}` };
 
+let schemaSeq = 0;
 export async function createTestDb() {
   if (process.env.TEST_DATABASE_URL) {
-    const db = createPgDb({ connectionString: process.env.TEST_DATABASE_URL, max: 10 });
-    // Files run serially in this mode (see vitest.config.js); reset to a clean public schema.
-    await db.exec('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+    // Each setup() gets its own schema, so several setups in one file never wipe each other's data.
+    const schema = `t_${process.pid}_${++schemaSeq}`;
+    const admin = createPgDb({ connectionString: process.env.TEST_DATABASE_URL, max: 1 });
+    await admin.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE; CREATE SCHEMA ${schema};`);
+    await admin.close();
+    const db = createPgDb({ connectionString: process.env.TEST_DATABASE_URL, max: 10, searchPath: schema });
+    const close = db.close;
+    db.close = async () => {
+      await db.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+      await close();
+    };
     return db;
   }
   return createPgliteDb();
