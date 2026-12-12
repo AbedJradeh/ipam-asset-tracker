@@ -1,0 +1,52 @@
+# Optional monitoring overlay: Prometheus scrapes the API on the internal network, Grafana shows the IPAM dashboard.
+#   docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d          (local)
+#   docker compose -f docker-compose.prod.yml -f docker-compose.monitoring.yml up -d     (prod)
+# Needs METRICS_TOKEN (>= 24 chars) and GRAFANA_ADMIN_PASSWORD in .env. Both UIs bind to 127.0.0.1 only:
+# reach them over an SSH tunnel (ssh -L 3001:127.0.0.1:3001 host). /metrics itself is never proxied by nginx.
+services:
+  api:
+    environment:
+      METRICS_TOKEN: ${METRICS_TOKEN:?set METRICS_TOKEN in .env (>= 24 chars)}
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - promdata:/prometheus
+    secrets: [metrics_token]
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"]
+    depends_on: { api: { condition: service_healthy } }
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3001}:3000"]
+    depends_on: [prometheus]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+secrets:
+  metrics_token:
+    environment: METRICS_TOKEN
+
+volumes:
+  promdata:
+  grafanadata:
