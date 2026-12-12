@@ -146,9 +146,20 @@ jobs:
   e2e:
     needs: [lint, test-backend, test-frontend]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      # App stack + monitoring overlay (Prometheus + Grafana) for every compose call in this job.
+      COMPOSE_FILE: docker-compose.yml:docker-compose.monitoring.yml
+      PROM_IMAGE: prom/prometheus:v2.55.1
     steps:
       - uses: actions/checkout@v5
+      - name: Validate monitoring config (promtool + dashboard JSON)
+        run: |
+          echo dummy > /tmp/metrics_token
+          docker run --rm --entrypoint promtool -v "$PWD/monitoring:/m:ro" -v /tmp/metrics_token:/run/secrets/metrics_token:ro \
+            "$PROM_IMAGE" check config /m/prometheus.yml
+          docker run --rm --entrypoint promtool -v "$PWD/monitoring:/m:ro" "$PROM_IMAGE" test rules /m/alerts.test.yml
+          python3 -c "import json; d=json.load(open('monitoring/grafana/dashboards/ipam.json')); assert d['uid']=='ipam-overview' and d['panels'], 'bad dashboard'"
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -157,9 +168,13 @@ jobs:
           {
             echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
             echo "API_TOKEN=$(openssl rand -hex 32)"
+            echo "METRICS_TOKEN=$(openssl rand -hex 32)"
+            echo "GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)"
           } > .env
       - name: Build and start the stack
         run: |
+          # compose secrets with `environment:` read the process env, so export .env first.
+          set -a; . ./.env; set +a
           docker compose up --build --detach
           # Readiness through nginx (TLS + proxy + DB + migrations), not just container state.
           for i in $(seq 1 60); do
@@ -171,6 +186,22 @@ jobs:
         run: |
           set -a; . ./.env; set +a
           SMOKE_INSECURE=1 node scripts/smoke.mjs https://localhost:8443 http://localhost:8080
+      - name: Monitoring - Prometheus scrapes the api, Grafana provisions the dashboard
+        run: |
+          set -a; . ./.env; set +a
+          q() { curl -sf --get --data-urlencode "query=$1" http://127.0.0.1:9090/api/v1/query; }
+          for i in $(seq 1 30); do
+            q 'up{job="ipam-api"} == 1' | grep -q '"value"' && q 'ipam_db_up == 1' | grep -q '"value"' && break
+            [ "$i" = 30 ] && { echo "prometheus never saw a healthy ipam-api target" >&2; curl -s http://127.0.0.1:9090/api/v1/targets >&2; exit 1; }
+            sleep 3
+          done
+          q 'sum(ipam_http_request_duration_seconds_count)' | grep -q '"value"' || { echo "no request histogram" >&2; exit 1; }
+          curl -sf http://127.0.0.1:9090/api/v1/rules | grep -q SubnetNearlyFull || { echo "alert rules not loaded" >&2; exit 1; }
+          curl -sf -u "admin:$GRAFANA_ADMIN_PASSWORD" http://127.0.0.1:3001/api/dashboards/uid/ipam-overview | grep -q '"uid":"ipam-overview"' \
+            || { echo "grafana dashboard not provisioned" >&2; exit 1; }
+          # /metrics must never be reachable through the public edge.
+          if curl -sk https://localhost:8443/metrics | grep -q ipam_build_info; then echo "/metrics leaked through nginx" >&2; exit 1; fi
+          echo "monitoring OK"
       - name: Container logs
         if: failure()
         run: docker compose logs --no-color --tail 200
@@ -178,9 +209,20 @@ jobs:
         if: always()
         run: docker compose down --volumes --remove-orphans
 
+  # Runs the real deploy.sh against the prod compose file: good release, then a crash-on-boot release
+  # that must be rejected by the health gate and rolled back with the data intact.
+  deploy-rehearsal:
+    needs: [lint, test-backend, test-frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rollback rehearsal
+        run: sh deploy/rehearse.sh
+
   images:
     name: image (${{ matrix.name }})
-    needs: [e2e, browser-e2e]
+    needs: [e2e, browser-e2e, deploy-rehearsal]
     runs-on: ubuntu-latest
     permissions:
       contents: read

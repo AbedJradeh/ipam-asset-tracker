@@ -3,7 +3,7 @@
 name: ipam
 
 x-api: &api
-  image: ghcr.io/${GHCR_OWNER:?set GHCR_OWNER (lowercase) in .env}/ipam-api:${IMAGE_TAG:-latest}
+  image: ${IMAGE_REGISTRY:-ghcr.io}/${GHCR_OWNER:?set GHCR_OWNER (lowercase) in .env}/ipam-api:${IMAGE_TAG:-latest}
   environment: &api-env
     NODE_ENV: production
     DATABASE_URL: postgres://ipam:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/ipam
@@ -55,7 +55,7 @@ services:
     restart: unless-stopped
 
   web:
-    image: ghcr.io/${GHCR_OWNER}/ipam-web:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${GHCR_OWNER}/ipam-web:${IMAGE_TAG:-latest}
     environment:
       SERVER_NAME: ${SERVER_NAME:-_}
       HTTPS_REDIRECT_PORT: ${HTTPS_REDIRECT_PORT:-}

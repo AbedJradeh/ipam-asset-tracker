@@ -25,7 +25,9 @@ revert() { if [ -n "$prev" ] && [ "$prev" != "$tag" ]; then echo "reverting IMAG
 set_tag "$tag"
 if ! $compose pull --quiet api web; then echo "image pull failed for $tag" >&2; revert; exit 1; fi
 if ! $compose run --rm migrate; then echo "migration failed for $tag; old containers untouched" >&2; revert; exit 1; fi
-$compose up -d --remove-orphans
+# Not fatal: web depends_on api service_healthy, so a crash-on-boot api makes `up` exit non-zero.
+# Under set -e that used to abort before the revert below ever ran. Fall through to the health gate instead.
+if ! $compose up -d --remove-orphans; then echo "compose up reported failure for $tag; checking health before deciding" >&2; fi
 
 port=$(sed -n 's/^HTTPS_PORT=//p' .env | tail -n 1)
 port=${port:-443}
