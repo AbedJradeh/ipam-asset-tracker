@@ -9,7 +9,6 @@ coverage/
 certs/
 backups/
 deploy-history.log
-.claude/settings.local.json
 test-results/
 playwright-report/
 blob-report/
