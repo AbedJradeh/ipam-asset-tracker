@@ -1,7 +1,6 @@
 node_modules
 coverage
 test
-.claude
 *.log
 .env*
 src/dev-lite.js
