@@ -131,3 +131,7 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
 - **Headers:** a strict CSP for the SPA (no inline scripts), HSTS, and helmet on the API.
 - **Rate limit:** 20 r/s per IP on `/api/` at the nginx layer.
 - **Health detail:** anonymous `/health` returns only `status`, `version` and `database.status` (same 200/503 semantics). Process, pool and pending-migration detail need an admin session or the shared token.
+
+## License
+
+All rights reserved. Published for portfolio review only; see [LICENSE](LICENSE).
