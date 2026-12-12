@@ -156,8 +156,9 @@ jobs:
       - name: Validate monitoring config (promtool + dashboard JSON)
         run: |
           echo dummy > /tmp/metrics_token
-          docker run --rm --entrypoint promtool -v "$PWD/monitoring:/m:ro" -v /tmp/metrics_token:/run/secrets/metrics_token:ro \
-            "$PROM_IMAGE" check config /m/prometheus.yml
+          # Same mount points as docker-compose.monitoring.yml, so the absolute rule_files path resolves.
+          docker run --rm --entrypoint promtool -v "$PWD/monitoring:/etc/prometheus:ro" -v /tmp/metrics_token:/run/secrets/metrics_token:ro \
+            "$PROM_IMAGE" check config /etc/prometheus/prometheus.yml
           docker run --rm --entrypoint promtool -v "$PWD/monitoring:/m:ro" "$PROM_IMAGE" test rules /m/alerts.test.yml
           python3 -c "import json; d=json.load(open('monitoring/grafana/dashboards/ipam.json')); assert d['uid']=='ipam-overview' and d['panels'], 'bad dashboard'"
       - uses: actions/setup-node@v5
@@ -204,10 +205,10 @@ jobs:
           echo "monitoring OK"
       - name: Container logs
         if: failure()
-        run: docker compose logs --no-color --tail 200
+        run: '[ -f .env ] || { echo "stack never started"; exit 0; }; docker compose logs --no-color --tail 200'
       - name: Tear down
         if: always()
-        run: docker compose down --volumes --remove-orphans
+        run: '[ -f .env ] || exit 0; docker compose down --volumes --remove-orphans'
 
   # Runs the real deploy.sh against the prod compose file: good release, then a crash-on-boot release
   # that must be rejected by the health gate and rolled back with the data intact.
