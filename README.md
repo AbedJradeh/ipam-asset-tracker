@@ -102,13 +102,27 @@ The workflow is [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml).
 | test-backend | all | full suite with coverage against a `postgres:17` service; migrate is idempotent (run twice) |
 | test-frontend | all | vitest and production build |
 | browser-e2e | all, after the test jobs | Playwright in Chromium against the real API: sign-in, read-only UI for anonymous users, IP allocation checked in the audit log, `/` search, CSV export download, CSV import with a rejected and an accepted file. Report uploaded on failure. |
-| e2e | all, after the jobs above | `docker compose up --build` of the real stack, then [`scripts/smoke.mjs`](scripts/smoke.mjs) through nginx: TLS, HTTP→HTTPS redirect, single HSTS/nosniff, CSP, `/health`, Swagger, 401 on anonymous writes, 409 on overlap, gateway-safe allocation. Logs dumped on failure. |
-| images | all, after e2e and browser-e2e | buildx multi-stage builds of `ipam-api` and `ipam-web`. Pushed to GHCR only off-PR, tagged `sha-xxxxxxx`, `latest` (main) and semver (`v*` tags). |
+| e2e | all, after the jobs above | `docker compose up --build` of the real stack, then [`scripts/smoke.mjs`](scripts/smoke.mjs) through nginx: TLS, HTTP→HTTPS redirect, single HSTS/nosniff, CSP, `/health`, Swagger, 401 on anonymous writes, 409 on overlap, gateway-safe allocation. Logs dumped on failure. Also validates the monitoring config (`promtool check config`, `promtool test rules`), boots Prometheus + Grafana with the stack, asserts the api target is up, `ipam_db_up == 1`, alert rules loaded, the dashboard provisioned, and that `/metrics` is not reachable through nginx. |
+| deploy-rehearsal | all, after the test jobs | [`deploy/rehearse.sh`](deploy/rehearse.sh): pushes a good and a crash-on-boot release to a throwaway registry, runs the real `deploy.sh` against `docker-compose.prod.yml`, and asserts the bad release is rejected, `IMAGE_TAG` is reverted, `/health` recovers and data survives. |
+| images | all, after e2e, browser-e2e and deploy-rehearsal | buildx multi-stage builds of `ipam-api` and `ipam-web`. Pushed to GHCR only off-PR, tagged `sha-xxxxxxx`, `latest` (main) and semver (`v*` tags). |
 | deploy | push to `main` | scp the compose file and `deploy.sh`, then run them over SSH with pinned host-key fingerprints |
 
 Required secrets for deploy: `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_PATH`, `DEPLOY_HOST_FINGERPRINT`, and optionally `DEPLOY_PORT`.
 - If `DEPLOY_HOST` is absent, deploy is skipped and the pipeline stays green.
 - Server setup is covered in [docs/RUNBOOK.md](docs/RUNBOOK.md).
+
+## Monitoring
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
+```
+
+- **Setup:** set `METRICS_TOKEN` (24+ chars) and `GRAFANA_ADMIN_PASSWORD` in `.env` first.
+- **Prometheus:** `http://127.0.0.1:9090`.
+- **Grafana:** `http://127.0.0.1:3001`, dashboard *IPAM / IPAM overview*. Both bind to loopback only.
+- **What the api exports:** request rate, latency, and 5xx by route template, DB health, pool usage, per-subnet utilization and free addresses, assets by status, and expiring warranties.
+- **Alerts:** see [monitoring/alerts.yml](monitoring/alerts.yml); promtool unit tests live in [monitoring/alerts.test.yml](monitoring/alerts.test.yml).
+- **More detail:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the request traces. [docs/INCIDENTS.md](docs/INCIDENTS.md) records the real defects found while building, and the guards that keep them fixed.
 
 ## Security model and known limits
 
