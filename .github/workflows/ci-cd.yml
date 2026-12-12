@@ -237,6 +237,8 @@ jobs:
             context: frontend
     steps:
       - uses: actions/checkout@v5
+      # arm64 too: the live demo runs on an Oracle Cloud Ampere A1 (Always Free) VM.
+      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
@@ -257,6 +259,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
+          platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -305,7 +308,7 @@ jobs:
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           fingerprint: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
-          source: docker-compose.prod.yml,docker-compose.oidc.yml,deploy/deploy.sh,.env.example
+          source: docker-compose.prod.yml,docker-compose.oidc.yml,deploy/deploy.sh,deploy/oracle/setup-tls.sh,.env.example
           target: ${{ secrets.DEPLOY_PATH }}
       - name: Pull, migrate, roll out, health-gate
         if: steps.gate.outputs.enabled == 'true'

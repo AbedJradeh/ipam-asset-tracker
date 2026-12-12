@@ -1,0 +1,37 @@
+#cloud-config
+# Oracle Cloud "Always Free" VM bootstrap for the IPAM live demo.
+# Paste into: Create instance > Show advanced options > Management > Cloud-init script.
+# Image: Canonical Ubuntu 24.04 (aarch64), shape VM.Standard.A1.Flex (e.g. 2 OCPU / 12 GB). SSH user: ubuntu.
+package_update: true
+package_upgrade: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - certbot
+  - curl
+  - iptables-persistent
+write_files:
+  # Demo data reset every night at 03:00 UTC: reloads the seed (sites, VLANs, subnets, IPs, assets).
+  # Users, sessions and the audit log are kept. Logs to /var/log/ipam-demo-reset.log.
+  - path: /etc/cron.d/ipam-demo
+    permissions: "0644"
+    content: |
+      SHELL=/bin/sh
+      0 3 * * * ubuntu cd /opt/ipam && docker compose -f docker-compose.prod.yml run --rm migrate node src/cli.js seed --force >> /var/log/ipam-demo-reset.log 2>&1
+  - path: /var/log/ipam-demo-reset.log
+    permissions: "0664"
+    owner: root:root
+    content: ""
+runcmd:
+  - usermod -aG docker ubuntu
+  - systemctl enable --now docker
+  - install -d -o ubuntu -g ubuntu -m 0755 /opt/ipam /opt/ipam/certs /opt/ipam/acme
+  - chown ubuntu:ubuntu /var/log/ipam-demo-reset.log
+  # Bootstrap cert so the first deploy passes deploy.sh's cert check; setup-tls.sh replaces it with Let's Encrypt.
+  - openssl req -x509 -nodes -newkey rsa:2048 -days 30 -subj /CN=ipam-bootstrap -keyout /opt/ipam/certs/tls.key -out /opt/ipam/certs/tls.crt
+  - chown 101:101 /opt/ipam/certs/tls.key /opt/ipam/certs/tls.crt && chmod 600 /opt/ipam/certs/tls.key
+  # Oracle's Ubuntu images ship an iptables INPUT chain ending in REJECT: opening the VCN security list
+  # alone is not enough. Insert ACCEPTs for 80/443 above the REJECT and persist them.
+  - iptables -I INPUT 5 -p tcp --dport 80 -m state --state NEW -j ACCEPT
+  - iptables -I INPUT 5 -p tcp --dport 443 -m state --state NEW -j ACCEPT
+  - netfilter-persistent save

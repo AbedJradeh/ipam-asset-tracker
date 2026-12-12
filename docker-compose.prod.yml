@@ -64,6 +64,7 @@ services:
       - "${HTTPS_PORT:-443}:8443"
     volumes:
       - ./certs:/etc/nginx/certs:ro   # tls.crt + tls.key required (deploy.sh checks)
+      - ./acme:/var/www/acme:ro       # ACME HTTP-01 challenges written by certbot on the host
     depends_on: { api: { condition: service_healthy } }
     # nginx runs as uid 101; own the tmpfs explicitly instead of relying on the 1777 default.
     # conf.d: envsubst renders templates here at start.

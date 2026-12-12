@@ -104,12 +104,12 @@ The workflow is [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml).
 | browser-e2e | all, after the test jobs | Playwright in Chromium against the real API: sign-in, read-only UI for anonymous users, IP allocation checked in the audit log, `/` search, CSV export download, CSV import with a rejected and an accepted file. Report uploaded on failure. |
 | e2e | all, after the jobs above | `docker compose up --build` of the real stack, then [`scripts/smoke.mjs`](scripts/smoke.mjs) through nginx: TLS, HTTP→HTTPS redirect, single HSTS/nosniff, CSP, `/health`, Swagger, 401 on anonymous writes, 409 on overlap, gateway-safe allocation. Logs dumped on failure. Also validates the monitoring config (`promtool check config`, `promtool test rules`), boots Prometheus + Grafana with the stack, asserts the api target is up, `ipam_db_up == 1`, alert rules loaded, the dashboard provisioned, and that `/metrics` is not reachable through nginx. |
 | deploy-rehearsal | all, after the test jobs | [`deploy/rehearse.sh`](deploy/rehearse.sh): pushes a good and a crash-on-boot release to a throwaway registry, runs the real `deploy.sh` against `docker-compose.prod.yml`, and asserts the bad release is rejected, `IMAGE_TAG` is reverted, `/health` recovers and data survives. |
-| images | all, after e2e, browser-e2e and deploy-rehearsal | buildx multi-stage builds of `ipam-api` and `ipam-web`. Pushed to GHCR only off-PR, tagged `sha-xxxxxxx`, `latest` (main) and semver (`v*` tags). |
+| images | all, after e2e, browser-e2e and deploy-rehearsal | buildx multi-stage builds of `ipam-api` and `ipam-web` for `linux/amd64` and `linux/arm64`. Pushed to GHCR only off-PR, tagged `sha-xxxxxxx`, `latest` (main) and semver (`v*` tags). |
 | deploy | push to `main` | scp the compose file and `deploy.sh`, then run them over SSH with pinned host-key fingerprints |
 
 Required secrets for deploy: `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_PATH`, `DEPLOY_HOST_FINGERPRINT`, and optionally `DEPLOY_PORT`.
 - If `DEPLOY_HOST` is absent, deploy is skipped and the pipeline stays green.
-- Server setup is covered in [docs/RUNBOOK.md](docs/RUNBOOK.md).
+- Server setup is covered in [docs/RUNBOOK.md](docs/RUNBOOK.md). For a $0 live demo on an Oracle Cloud Always Free arm64 VM, with a Let's Encrypt cert on sslip.io and a nightly data reset, see [docs/LIVE-DEMO.md](docs/LIVE-DEMO.md).
 
 ## Monitoring
 

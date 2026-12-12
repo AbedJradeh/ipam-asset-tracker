@@ -14,6 +14,8 @@ server {
     server_name ${SERVER_NAME};
 
     location = /nginx-health { access_log off; default_type text/plain; return 200 "ok\n"; }
+    # Let's Encrypt HTTP-01 webroot (deploy/oracle/setup-tls.sh); 404s harmlessly where nothing is mounted.
+    location /.well-known/acme-challenge/ { root /var/www/acme; default_type text/plain; }
     location / { return 301 https://$host${HTTPS_REDIRECT_PORT}$request_uri; }
 }
 
